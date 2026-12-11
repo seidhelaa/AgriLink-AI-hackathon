@@ -1,0 +1,580 @@
+import base64
+import os
+import secrets
+import sqlite3
+from pathlib import Path
+from functools import wraps
+
+import requests
+from flask import Flask, g, jsonify, request, send_from_directory, session
+from werkzeug.security import check_password_hash, generate_password_hash
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "agrilink.db"))
+PREVIEW_MODE = os.getenv("PUBLIC_PREVIEW", "1") != "0"
+
+app = Flask(__name__, static_folder="static", static_url_path="")
+app.secret_key = os.getenv("SECRET_KEY", secrets.token_hex(32))
+app.config.update(
+    MAX_CONTENT_LENGTH=5 * 1024 * 1024,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="None" if PREVIEW_MODE else "Lax",
+    SESSION_COOKIE_SECURE=PREVIEW_MODE,
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT UNIQUE NOT NULL,
+    password TEXT NOT NULL,
+    phone TEXT DEFAULT '',
+    farm_size TEXT DEFAULT '',
+    region TEXT DEFAULT '',
+    bio TEXT DEFAULT '',
+    created TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS products(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    crop TEXT NOT NULL,
+    quantity REAL DEFAULT 0,
+    unit TEXT DEFAULT 'kg',
+    location TEXT NOT NULL,
+    price REAL NOT NULL CHECK(price > 0),
+    created TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS orders(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    tx_ref TEXT UNIQUE NOT NULL,
+    amount REAL NOT NULL,
+    status TEXT NOT NULL,
+    created TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS diagnoses(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    created TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS posts(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    created TEXT DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+LOCATIONS = {
+    "Addis Ababa": {"lat": 9.03, "lon": 38.74},
+    "Bahir Dar": {"lat": 11.59, "lon": 37.39},
+    "Hawassa": {"lat": 7.06, "lon": 38.48},
+    "Mekelle": {"lat": 13.50, "lon": 39.47},
+    "Jimma": {"lat": 7.67, "lon": 36.83},
+}
+
+
+def get_db():
+    if "db" not in g:
+        g.db = sqlite3.connect(app.config.get("DB_PATH", DB_PATH))
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_error=None):
+    if "db" in g:
+        g.db.close()
+
+
+def init_db():
+    Path(app.config.get("DB_PATH", DB_PATH)).parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(app.config.get("DB_PATH", DB_PATH))
+    connection.executescript(SCHEMA)
+    connection.commit()
+    connection.close()
+
+
+def query(sql, *args):
+    return [dict(row) for row in get_db().execute(sql, args).fetchall()]
+
+
+def execute(sql, *args):
+    cursor = get_db().execute(sql, args)
+    get_db().commit()
+    return cursor.lastrowid
+
+
+def error(message, status=400):
+    return jsonify(error=message), status
+
+
+def json_body():
+    return request.get_json(silent=True) or {}
+
+
+def csrf_token():
+    token = session.get("csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
+
+
+def csrf_protected(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        expected = session.get("csrf_token")
+        supplied = request.headers.get("X-CSRF-Token")
+        if not expected or not supplied or not secrets.compare_digest(expected, supplied):
+            return error("Your session needs to be refreshed. Please try again.", 403)
+        return function(*args, **kwargs)
+
+    return wrapped
+
+
+def auth(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if "uid" not in session:
+            return error("Please log in to continue.", 401)
+        return function(*args, **kwargs)
+
+    return wrapped
+
+
+def public_user(user):
+    return {
+        "id": user["id"],
+        "name": user["name"],
+        "email": user["email"],
+        "phone": user.get("phone", "") or "",
+        "farm_size": user.get("farm_size", "") or "",
+        "region": user.get("region", "") or "",
+        "bio": user.get("bio", "") or "",
+        "created": user.get("created", ""),
+    }
+
+
+def current_user():
+    users = query("SELECT * FROM users WHERE id = ?", session["uid"])
+    return users[0] if users else None
+
+
+def validate_text(value, label, limit=120, required=True):
+    text = str(value or "").strip()
+    if required and not text:
+        raise ValueError(f"{label} is required.")
+    if len(text) > limit:
+        raise ValueError(f"{label} must be {limit} characters or fewer.")
+    return text
+
+
+def ai_configuration():
+    if os.getenv("ANTHROPIC_API_KEY"):
+        return {"provider": "Anthropic", "configured": True}
+    return {"provider": "AI provider", "configured": False}
+
+
+def ask_ai(content):
+    key = os.getenv("ANTHROPIC_API_KEY")
+    if not key:
+        raise RuntimeError(
+            "AI analysis is unavailable because ANTHROPIC_API_KEY is not configured. "
+            "Add a server-side key to enable real analysis."
+        )
+    response = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        timeout=60,
+        headers={
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        },
+        json={
+            "model": os.getenv("AI_MODEL", "claude-3-5-sonnet-20241022"),
+            "max_tokens": 2000,
+            "system": (
+                "You advise Ethiopian farmers. Be practical and safe. Never claim a confirmed "
+                "diagnosis. Explain uncertainty and advise a local agronomist when unsure."
+            ),
+            "messages": [{"role": "user", "content": content}],
+        },
+    )
+    response.raise_for_status()
+    return "".join(block.get("text", "") for block in response.json().get("content", []))
+
+
+def weather_recommendations(payload):
+    current = payload.get("current", {})
+    daily = payload.get("daily", {})
+    recommendations = []
+    rain_today = float((daily.get("precipitation_sum") or [0])[0] or 0)
+    humidity = float(current.get("relative_humidity_2m") or 0)
+    temperature = float(current.get("temperature_2m") or 0)
+    if rain_today >= 5:
+        recommendations.append("Rain is forecast today; delay spraying and check drainage before field work.")
+    elif humidity >= 82:
+        recommendations.append("High humidity can increase fungal pressure; scout leaves early and avoid wet-canopy work.")
+    else:
+        recommendations.append("Conditions look suitable for routine scouting; check soil moisture before irrigating.")
+    if temperature >= 30:
+        recommendations.append("Plan strenuous field work and irrigation for the cooler morning hours.")
+    elif temperature <= 10:
+        recommendations.append("Cool conditions are expected; protect sensitive seedlings and monitor overnight lows.")
+    else:
+        recommendations.append("Moderate temperatures support field activity, but confirm conditions on your farm.")
+    return recommendations
+
+
+def comparison_rows(products):
+    groups = {}
+    for product in products:
+        key = product["crop"].strip().lower()
+        item = groups.setdefault(
+            key,
+            {
+                "crop": product["crop"],
+                "listings": 0,
+                "min_price": product["price"],
+                "max_price": product["price"],
+                "average_price": 0,
+                "unit": product.get("unit") or "kg",
+                "locations": set(),
+            },
+        )
+        item["listings"] += 1
+        item["min_price"] = min(item["min_price"], product["price"])
+        item["max_price"] = max(item["max_price"], product["price"])
+        item["average_price"] += product["price"]
+        item["locations"].add(product["location"])
+    rows = []
+    for item in groups.values():
+        count = item["listings"]
+        rows.append(
+            {
+                "crop": item["crop"],
+                "listings": count,
+                "min_price": round(item["min_price"], 2),
+                "max_price": round(item["max_price"], 2),
+                "average_price": round(item["average_price"] / count, 2),
+                "unit": item["unit"],
+                "locations": sorted(item["locations"]),
+                "source": "AgriLink community listings",
+            }
+        )
+    return sorted(rows, key=lambda row: row["crop"].lower())
+
+
+@app.get("/")
+def home():
+    return send_from_directory(str(BASE_DIR / "static"), "index.html")
+
+
+@app.get("/manus-routes.json")
+def routes_manifest():
+    return send_from_directory(BASE_DIR, "manus-routes.json")
+
+
+@app.get("/api/health")
+def health():
+    return jsonify(ok=True, service="AgriLink AI")
+
+
+@app.get("/api/csrf")
+def get_csrf():
+    return jsonify(token=csrf_token())
+
+
+@app.get("/api/me")
+def me():
+    user = current_user() if "uid" in session else None
+    return jsonify(user=public_user(user) if user else None, ai=ai_configuration(), payments=bool(os.getenv("CHAPA_SECRET_KEY")))
+
+
+@app.post("/api/<any(register,login):mode>")
+def account(mode):
+    data = json_body()
+    email = str(data.get("email", "")).strip().lower()
+    password = str(data.get("password", ""))
+    if "@" not in email or len(password) < 8:
+        return error("Enter a valid email and a password with at least 8 characters.")
+    if mode == "register":
+        try:
+            name = validate_text(data.get("name"), "Name", 80)
+            execute(
+                "INSERT INTO users(name, email, password) VALUES(?,?,?)",
+                name,
+                email,
+                generate_password_hash(password),
+            )
+        except ValueError as exc:
+            return error(str(exc))
+        except sqlite3.IntegrityError:
+            return error("That email is already registered. Try logging in instead.")
+    users = query("SELECT * FROM users WHERE email = ?", email)
+    if not users or not check_password_hash(users[0]["password"], password):
+        return error("Email or password is incorrect.", 401)
+    session.clear()
+    session["uid"] = users[0]["id"]
+    csrf_token()
+    return jsonify(user=public_user(users[0]), ai=ai_configuration(), payments=bool(os.getenv("CHAPA_SECRET_KEY")), csrf=csrf_token())
+
+
+@app.post("/api/logout")
+@auth
+@csrf_protected
+def logout():
+    session.clear()
+    return jsonify(ok=True)
+
+
+@app.route("/api/profile", methods=["GET", "PUT"])
+@auth
+def profile():
+    if request.method == "GET":
+        return jsonify(user=public_user(current_user()))
+    if not session.get("csrf_token") or not secrets.compare_digest(session["csrf_token"], request.headers.get("X-CSRF-Token", "")):
+        return error("Your session needs to be refreshed. Please try again.", 403)
+    data = json_body()
+    try:
+        name = validate_text(data.get("name"), "Name", 80)
+        phone = validate_text(data.get("phone"), "Phone", 40, required=False)
+        farm_size = validate_text(data.get("farm_size"), "Farm size", 40, required=False)
+        region = validate_text(data.get("region"), "Region", 80, required=False)
+        bio = validate_text(data.get("bio"), "Bio", 280, required=False)
+    except ValueError as exc:
+        return error(str(exc))
+    execute(
+        "UPDATE users SET name=?, phone=?, farm_size=?, region=?, bio=? WHERE id=?",
+        name,
+        phone,
+        farm_size,
+        region,
+        bio,
+        session["uid"],
+    )
+    return jsonify(user=public_user(current_user()))
+
+
+@app.post("/api/chat")
+@auth
+@csrf_protected
+def chat():
+    data = json_body()
+    try:
+        question = validate_text(data.get("question"), "Question", 2000)
+        language = validate_text(data.get("lang", "English"), "Language", 40)
+    except ValueError as exc:
+        return error(str(exc))
+    return jsonify(answer=ask_ai(f"Answer in {language}: {question}"), source="Anthropic")
+
+
+@app.post("/api/diagnose")
+@auth
+@csrf_protected
+def diagnose():
+    uploaded = request.files.get("image")
+    if not uploaded or uploaded.mimetype not in ("image/jpeg", "image/png", "image/webp"):
+        return error("Upload a JPG, PNG, or WEBP image up to 5 MB.")
+    image_data = base64.b64encode(uploaded.read()).decode()
+    prompt = (
+        f"In {request.form.get('lang', 'English')}, review this crop image. Describe visible symptoms, "
+        "possible diseases or pests, visual evidence, uncertainty, and safe next steps. "
+        "Do not claim a confirmed diagnosis."
+    )
+    answer = ask_ai(
+        [
+            {"type": "image", "source": {"type": "base64", "media_type": uploaded.mimetype, "data": image_data}},
+            {"type": "text", "text": prompt},
+        ]
+    )
+    execute("INSERT INTO diagnoses(user_id, result) VALUES(?,?)", session["uid"], answer)
+    return jsonify(answer=answer, source="Anthropic", disclaimer="AI suggestions are not a confirmed diagnosis.")
+
+
+@app.get("/api/weather")
+def weather():
+    location_name = request.args.get("location", "Addis Ababa")
+    location = LOCATIONS.get(location_name)
+    if not location:
+        try:
+            location = {"lat": float(request.args["lat"]), "lon": float(request.args["lon"])}
+            location_name = "Selected location"
+        except (KeyError, ValueError):
+            return error("Choose a supported location or provide valid coordinates.")
+    response = requests.get(
+        "https://api.open-meteo.com/v1/forecast",
+        timeout=15,
+        params={
+            "latitude": location["lat"],
+            "longitude": location["lon"],
+            "timezone": "Africa/Addis_Ababa",
+            "forecast_days": 5,
+            "current": "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,weather_code",
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max",
+        },
+    )
+    response.raise_for_status()
+    payload = response.json()
+    return jsonify(
+        source="Open-Meteo",
+        location=location_name,
+        coordinates=location,
+        current=payload.get("current", {}),
+        daily=payload.get("daily", {}),
+        recommendations=weather_recommendations(payload),
+        disclaimer="Forecast data is live from Open-Meteo; recommendations are general guidance, not agronomic advice.",
+    )
+
+
+@app.get("/api/data")
+@auth
+def data():
+    products = query(
+        """SELECT p.*, u.name AS seller, u.email AS seller_email
+           FROM products p JOIN users u ON u.id = p.user_id ORDER BY p.id DESC"""
+    )
+    posts = query(
+        """SELECT p.body, p.created, u.name FROM posts p
+           JOIN users u ON u.id = p.user_id ORDER BY p.id DESC LIMIT 40"""
+    )
+    diagnoses = query("SELECT result, created FROM diagnoses WHERE user_id=? ORDER BY id DESC LIMIT 20", session["uid"])
+    orders = query(
+        """SELECT o.tx_ref, o.amount, o.status, o.created, p.crop, p.location
+           FROM orders o JOIN products p ON p.id=o.product_id
+           WHERE o.user_id=? ORDER BY o.id DESC""",
+        session["uid"],
+    )
+    stats = query("SELECT crop AS label, COUNT(*) AS n FROM products GROUP BY crop ORDER BY n DESC")
+    user = current_user()
+    return jsonify(
+        user=public_user(user),
+        products=products,
+        posts=posts,
+        diagnoses=diagnoses,
+        orders=orders,
+        stats=stats,
+        price_comparison=comparison_rows(products),
+        ai=ai_configuration(),
+        payments=bool(os.getenv("CHAPA_SECRET_KEY")),
+    )
+
+
+@app.post("/api/products")
+@auth
+@csrf_protected
+def add_product():
+    data = json_body()
+    try:
+        crop = validate_text(data.get("crop"), "Crop", 80)
+        location = validate_text(data.get("location"), "Location", 80)
+        unit = validate_text(data.get("unit", "kg"), "Unit", 20)
+        quantity = float(data.get("quantity", 0) or 0)
+        price = float(data.get("price") or 0)
+        if quantity < 0 or quantity > 1e9 or not 0 < price < 1e9:
+            raise ValueError("Enter a valid positive price and a non-negative quantity.")
+    except (TypeError, ValueError) as exc:
+        return error(str(exc) or "Enter a valid crop, quantity, location, and price.")
+    execute(
+        "INSERT INTO products(user_id,crop,quantity,unit,location,price) VALUES(?,?,?,?,?,?)",
+        session["uid"],
+        crop,
+        quantity,
+        unit,
+        location,
+        price,
+    )
+    return jsonify(ok=True)
+
+
+@app.post("/api/posts")
+@auth
+@csrf_protected
+def add_post():
+    try:
+        text = validate_text(json_body().get("body"), "Post", 1000)
+    except ValueError as exc:
+        return error(str(exc))
+    execute("INSERT INTO posts(user_id,body) VALUES(?,?)", session["uid"], text)
+    return jsonify(ok=True)
+
+
+def chapa(method, path, **kwargs):
+    key = os.getenv("CHAPA_SECRET_KEY")
+    if not key:
+        raise RuntimeError("Payments are not configured. No money moved.")
+    response = requests.request(
+        method,
+        "https://api.chapa.co/v1/transaction/" + path,
+        timeout=30,
+        headers={"Authorization": "Bearer " + key},
+        **kwargs,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+@app.post("/api/pay/<int:product_id>")
+@auth
+@csrf_protected
+def pay(product_id):
+    products = query("SELECT * FROM products WHERE id=?", product_id)
+    if not products:
+        return error("Listing not found.", 404)
+    product = products[0]
+    reference = "agri-" + secrets.token_hex(8)
+    checkout = chapa(
+        "POST",
+        "initialize",
+        json={
+            "amount": str(product["price"]),
+            "currency": "ETB",
+            "tx_ref": reference,
+            "return_url": os.getenv("BASE_URL", "http://localhost:5000"),
+        },
+    )
+    execute(
+        "INSERT INTO orders(user_id,product_id,tx_ref,amount,status) VALUES(?,?,?,?,?)",
+        session["uid"],
+        product_id,
+        reference,
+        product["price"],
+        "pending",
+    )
+    return jsonify(url=checkout["data"]["checkout_url"], reference=reference)
+
+
+@app.post("/api/verify/<reference>")
+@auth
+@csrf_protected
+def verify(reference):
+    orders = query("SELECT * FROM orders WHERE tx_ref=? AND user_id=?", reference, session["uid"])
+    if not orders:
+        return error("Order not found.", 404)
+    result = chapa("GET", "verify/" + reference).get("data", {})
+    if result.get("status") == "success" and float(result.get("amount", 0)) >= orders[0]["amount"]:
+        execute("UPDATE orders SET status='paid' WHERE tx_ref=?", reference)
+    return jsonify(ok=True, status=result.get("status", "unknown"))
+
+
+@app.errorhandler(RuntimeError)
+@app.errorhandler(requests.RequestException)
+def upstream(exc):
+    if isinstance(exc, RuntimeError):
+        return error(str(exc), 503)
+    return error("The external service is unavailable right now. Try again later.", 502)
+
+
+@app.errorhandler(413)
+def too_large(_exc):
+    return error("The uploaded file is larger than 5 MB.", 413)
+
+
+init_db()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "3000")))
