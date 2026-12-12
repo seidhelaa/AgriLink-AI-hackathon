@@ -9,6 +9,10 @@ class AgriLinkApiTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         os.environ["PUBLIC_PREVIEW"] = "0"
         os.environ.pop("ANTHROPIC_API_KEY", None)
+        os.environ.pop("OPENAI_API_KEY", None)
+        os.environ.pop("OPENAI_API_BASE", None)
+        os.environ.pop("MANUS_API_URL", None)
+        os.environ.pop("MANUS_API_KEY", None)
         from app import app, init_db
 
         self.app = app
@@ -25,7 +29,9 @@ class AgriLinkApiTests(unittest.TestCase):
 
     def test_health_and_route_manifest(self):
         self.assertEqual(self.client.get("/api/health").status_code, 200)
-        self.assertEqual(self.client.get("/manus-routes.json").get_json()["routes"][0]["path"], "/")
+        manifest = self.client.get("/manus-routes.json")
+        self.assertEqual(manifest.get_json()["routes"][0]["path"], "/")
+        manifest.close()
 
     def test_register_profile_listing_and_price_comparison(self):
         response = self.client.post(
@@ -67,6 +73,18 @@ class AgriLinkApiTests(unittest.TestCase):
         chat = self.client.post("/api/chat", json={"question": "When should I plant?"}, headers=self.headers())
         self.assertEqual(chat.status_code, 503)
         self.assertIn("not configured", chat.get_json()["error"])
+
+    @patch("app.requests.post")
+    def test_manus_text_adapter_uses_project_service_when_configured(self, mocked_post):
+        mocked_post.return_value.raise_for_status.return_value = None
+        mocked_post.return_value.json.return_value = {"choices": [{"message": {"content": "managed response"}}]}
+        from app import ai_configuration, ask_ai
+
+        with patch.dict(os.environ, {"MANUS_API_URL": "https://manus.example", "MANUS_API_KEY": "test-key"}):
+            self.assertEqual(ai_configuration()["provider"], "Manus AI")
+            self.assertTrue(ai_configuration()["vision"])
+            self.assertEqual(ask_ai("hello"), "managed response")
+        self.assertIn("/v1/chat/completions", mocked_post.call_args.args[0])
 
     @patch("app.requests.get")
     def test_weather_returns_source_and_recommendations(self, mocked_get):

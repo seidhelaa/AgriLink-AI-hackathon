@@ -6,7 +6,7 @@ from pathlib import Path
 from functools import wraps
 
 import requests
-from flask import Flask, g, jsonify, request, send_from_directory, session
+from flask import Flask, g, has_request_context, jsonify, request, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -174,38 +174,188 @@ def validate_text(value, label, limit=120, required=True):
 
 
 def ai_configuration():
+    if os.getenv("MANUS_API_URL") and os.getenv("MANUS_API_KEY"):
+        return {"provider": "Manus AI", "configured": True, "vision": True}
     if os.getenv("ANTHROPIC_API_KEY"):
-        return {"provider": "Anthropic", "configured": True}
-    return {"provider": "AI provider", "configured": False}
+        return {"provider": "Anthropic", "configured": True, "vision": True}
+    if os.getenv("OPENAI_API_KEY"):
+        base_url = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
+        default_vision = "manus.im" not in base_url
+        vision = os.getenv("OPENAI_VISION_SUPPORTED", "1" if default_vision else "0") == "1"
+        return {"provider": "OpenAI-compatible", "configured": True, "vision": vision}
+    return {"provider": "AI provider", "configured": False, "vision": False}
+
+
+def openai_content(content):
+    if isinstance(content, str):
+        return content
+    converted = []
+    for block in content:
+        if block.get("type") == "text":
+            converted.append({"type": "text", "text": block.get("text", "")})
+        elif block.get("type") == "image":
+            source = block.get("source", {})
+            converted.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{source.get('media_type', 'image/jpeg')};base64,{source.get('data', '')}"
+                    },
+                }
+            )
+    return converted
+
+
+def manus_image_url(source):
+    api_url = os.getenv("MANUS_API_URL", "").rstrip("/")
+    api_key = os.getenv("MANUS_API_KEY", "")
+    if not api_url or not api_key:
+        raise RuntimeError("Managed AI storage is not configured for image analysis.")
+    media_type = source.get("media_type", "image/jpeg")
+    extension = media_type.split("/")[-1].replace("jpeg", "jpg")
+    owner = session.get("uid", "anonymous") if has_request_context() else "anonymous"
+    path = f"private/diagnoses/{owner}/{secrets.token_hex(12)}.{extension}"
+    headers = {"Authorization": "Bearer " + api_key}
+    presign = requests.get(
+        api_url + "/v1/storage/presign/put",
+        params={"path": path},
+        headers=headers,
+        timeout=30,
+    )
+    presign.raise_for_status()
+    upload_url = presign.json().get("url")
+    if not upload_url:
+        raise RuntimeError("Managed AI image storage did not return an upload URL.")
+    upload = requests.put(
+        upload_url,
+        data=base64.b64decode(source.get("data", "")),
+        headers={"Content-Type": media_type},
+        timeout=30,
+    )
+    upload.raise_for_status()
+    signed = requests.get(
+        api_url + "/v1/storage/presign/get",
+        params={"path": path, "expires": 300},
+        headers=headers,
+        timeout=30,
+    )
+    signed.raise_for_status()
+    image_url = signed.json().get("url")
+    if not image_url:
+        raise RuntimeError("Managed AI image storage did not return a signed image URL.")
+    return image_url
+
+
+def manus_content(content):
+    if isinstance(content, str):
+        return content
+    converted = []
+    for block in content:
+        if block.get("type") == "text":
+            converted.append({"type": "text", "text": block.get("text", "")})
+        elif block.get("type") == "image":
+            converted.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": manus_image_url(block.get("source", {})), "detail": "auto"},
+                }
+            )
+    return converted
+
+
+def completion_text(payload):
+    message = payload.get("choices", [{}])[0].get("message", {}).get("content", "")
+    if isinstance(message, list):
+        return "".join(block.get("text", "") for block in message if isinstance(block, dict))
+    return message
 
 
 def ask_ai(content):
-    key = os.getenv("ANTHROPIC_API_KEY")
-    if not key:
-        raise RuntimeError(
-            "AI analysis is unavailable because ANTHROPIC_API_KEY is not configured. "
-            "Add a server-side key to enable real analysis."
+    manus_url = os.getenv("MANUS_API_URL")
+    manus_key = os.getenv("MANUS_API_KEY")
+    if manus_url and manus_key:
+        response = requests.post(
+            manus_url.rstrip("/") + "/v1/chat/completions",
+            timeout=90,
+            headers={
+                "Authorization": "Bearer " + manus_key,
+                "content-type": "application/json",
+            },
+            json={
+                "model": os.getenv("MANUS_AI_MODEL", "gemini-3.8-flash"),
+                "max_tokens": 2000,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You advise Ethiopian farmers. Be practical and safe. Never claim a confirmed "
+                            "diagnosis. Explain uncertainty and advise a local agronomist when unsure."
+                        ),
+                    },
+                    {"role": "user", "content": manus_content(content)},
+                ],
+            },
         )
+        response.raise_for_status()
+        answer = completion_text(response.json())
+        if not answer.strip():
+            raise RuntimeError("Managed AI returned an empty response.")
+        return answer
+
+    anthropic_key = os.getenv("ANTHROPIC_API_KEY")
+    if anthropic_key:
+        response = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            timeout=60,
+            headers={
+                "x-api-key": anthropic_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": os.getenv("AI_MODEL", "claude-3-5-sonnet-20241022"),
+                "max_tokens": 2000,
+                "system": (
+                    "You advise Ethiopian farmers. Be practical and safe. Never claim a confirmed "
+                    "diagnosis. Explain uncertainty and advise a local agronomist when unsure."
+                ),
+                "messages": [{"role": "user", "content": content}],
+            },
+        )
+        response.raise_for_status()
+        return "".join(block.get("text", "") for block in response.json().get("content", []))
+
+    openai_key = os.getenv("OPENAI_API_KEY")
+    if not openai_key:
+        raise RuntimeError(
+            "AI analysis is unavailable because the server-side AI provider is not configured. "
+            "Add the managed Manus AI service, ANTHROPIC_API_KEY, or OPENAI_API_KEY to enable real analysis."
+        )
+    base_url = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1").rstrip("/")
     response = requests.post(
-        "https://api.anthropic.com/v1/messages",
+        base_url + "/chat/completions",
         timeout=60,
         headers={
-            "x-api-key": key,
-            "anthropic-version": "2023-06-01",
+            "Authorization": "Bearer " + openai_key,
             "content-type": "application/json",
         },
         json={
-            "model": os.getenv("AI_MODEL", "claude-3-5-sonnet-20241022"),
+            "model": os.getenv("OPENAI_MODEL", "gpt-5-mini"),
             "max_tokens": 2000,
-            "system": (
-                "You advise Ethiopian farmers. Be practical and safe. Never claim a confirmed "
-                "diagnosis. Explain uncertainty and advise a local agronomist when unsure."
-            ),
-            "messages": [{"role": "user", "content": content}],
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You advise Ethiopian farmers. Be practical and safe. Never claim a confirmed "
+                        "diagnosis. Explain uncertainty and advise a local agronomist when unsure."
+                    ),
+                },
+                {"role": "user", "content": openai_content(content)},
+            ],
         },
     )
     response.raise_for_status()
-    return "".join(block.get("text", "") for block in response.json().get("content", []))
+    return completion_text(response.json())
 
 
 def weather_recommendations(payload):
@@ -370,13 +520,19 @@ def chat():
         language = validate_text(data.get("lang", "English"), "Language", 40)
     except ValueError as exc:
         return error(str(exc))
-    return jsonify(answer=ask_ai(f"Answer in {language}: {question}"), source="Anthropic")
+    return jsonify(answer=ask_ai(f"Answer in {language}: {question}"), source=ai_configuration()["provider"])
 
 
 @app.post("/api/diagnose")
 @auth
 @csrf_protected
 def diagnose():
+    if not ai_configuration()["vision"]:
+        return error(
+            "Crop image analysis is unavailable because the configured AI provider is text-only. "
+            "Use Anthropic or a vision-capable OpenAI provider for Crop Doctor.",
+            503,
+        )
     uploaded = request.files.get("image")
     if not uploaded or uploaded.mimetype not in ("image/jpeg", "image/png", "image/webp"):
         return error("Upload a JPG, PNG, or WEBP image up to 5 MB.")
@@ -393,7 +549,7 @@ def diagnose():
         ]
     )
     execute("INSERT INTO diagnoses(user_id, result) VALUES(?,?)", session["uid"], answer)
-    return jsonify(answer=answer, source="Anthropic", disclaimer="AI suggestions are not a confirmed diagnosis.")
+    return jsonify(answer=answer, source=ai_configuration()["provider"], disclaimer="AI suggestions are not a confirmed diagnosis.")
 
 
 @app.get("/api/weather")
