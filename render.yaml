@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: agrilink-ai
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --bind 0.0.0.0:$PORT app:app
+    healthCheckPath: /api/health
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: PUBLIC_PREVIEW
+        value: "1"
+      - key: DB_PATH
+        value: /var/data/agrilink.db
+      - key: MANUS_API_URL
+        sync: false
+      - key: MANUS_API_KEY
+        sync: false
+      - key: CHAPA_SECRET_KEY
+        sync: false
+      - key: BASE_URL
+        sync: false
+    disk:
+      name: agrilink-data
+      mountPath: /var/data
+      sizeGB: 1

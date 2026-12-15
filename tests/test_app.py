@@ -65,6 +65,75 @@ class AgriLinkApiTests(unittest.TestCase):
         self.assertEqual(data.get_json()["price_comparison"][0]["average_price"], 1200)
         self.assertEqual(len(data.get_json()["posts"]), 1)
 
+    def test_accounts_keep_separate_history_and_language_after_logout_login(self):
+        first = self.client.post(
+            "/api/register",
+            json={
+                "name": "First Farmer",
+                "email": "first@example.com",
+                "password": "securepass",
+                "language": "Afaan Oromo",
+            },
+        )
+        self.assertEqual(first.status_code, 200)
+        self.csrf = first.get_json()["csrf"]
+        self.assertEqual(first.get_json()["user"]["language"], "Afaan Oromo")
+        from app import execute
+
+        with self.app.app_context():
+            execute("INSERT INTO diagnoses(user_id,result) VALUES(?,?)", first.get_json()["user"]["id"], "First private scan")
+        self.assertEqual(len(self.client.get("/api/data").get_json()["diagnoses"]), 1)
+
+        logout = self.client.post("/api/logout", headers=self.headers())
+        self.assertEqual(logout.status_code, 200)
+        self.csrf = self.client.get("/api/csrf").get_json()["token"]
+        second = self.client.post(
+            "/api/register",
+            json={"name": "Second Farmer", "email": "second@example.com", "password": "securepass", "language": "Tigrinya"},
+        )
+        self.assertEqual(second.status_code, 200)
+        self.csrf = second.get_json()["csrf"]
+        self.assertEqual(second.get_json()["user"]["language"], "Tigrinya")
+        self.assertEqual(self.client.get("/api/data").get_json()["diagnoses"], [])
+
+        self.client.post("/api/logout", headers=self.headers())
+        self.csrf = self.client.get("/api/csrf").get_json()["token"]
+        login = self.client.post("/api/login", json={"email": "first@example.com", "password": "securepass"})
+        self.assertEqual(login.status_code, 200)
+        self.csrf = login.get_json()["csrf"]
+        self.assertEqual(login.get_json()["user"]["language"], "Afaan Oromo")
+        self.assertEqual(self.client.get("/api/data").get_json()["diagnoses"][0]["result"], "First private scan")
+
+        preferences = self.client.put("/api/preferences", json={"language": "Somali"}, headers=self.headers())
+        self.assertEqual(preferences.status_code, 200)
+        self.assertEqual(preferences.get_json()["user"]["language"], "Somali")
+
+    @patch("app.chapa")
+    def test_premium_checkout_and_verified_history_export(self, mocked_chapa):
+        response = self.client.post(
+            "/api/register",
+            json={"name": "Premium Farmer", "email": "premium@example.com", "password": "securepass"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.csrf = response.get_json()["csrf"]
+
+        with patch.dict(os.environ, {"CHAPA_SECRET_KEY": "test-chapa", "BASE_URL": "https://agrilink.example"}):
+            mocked_chapa.return_value = {"data": {"checkout_url": "https://checkout.example/premium"}}
+            checkout = self.client.post("/api/premium/checkout", json={}, headers=self.headers())
+            self.assertEqual(checkout.status_code, 200)
+            reference = checkout.get_json()["reference"]
+            self.assertEqual(checkout.get_json()["amount"], 199)
+            self.assertEqual(self.client.get("/api/data").get_json()["premium"]["active"], False)
+
+            from app import execute
+
+            with self.app.app_context():
+                execute("UPDATE subscriptions SET status='active' WHERE tx_ref=?", reference)
+                execute("INSERT INTO diagnoses(user_id,result) VALUES(?,?)", response.get_json()["user"]["id"], "Premium export scan")
+            exported = self.client.get("/api/history/export")
+            self.assertEqual(exported.status_code, 200)
+            self.assertIn("Premium export scan", exported.get_data(as_text=True))
+
     def test_mutations_require_csrf_and_ai_does_not_fake_answer(self):
         response = self.client.post("/api/register", json={"name": "Test Farmer", "email": "test@example.com", "password": "securepass"})
         self.csrf = response.get_json()["csrf"]

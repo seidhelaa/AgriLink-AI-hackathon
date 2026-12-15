@@ -1,12 +1,15 @@
 import base64
+import csv
+import io
 import os
 import secrets
 import sqlite3
 from pathlib import Path
 from functools import wraps
+from urllib.parse import quote
 
 import requests
-from flask import Flask, g, has_request_context, jsonify, request, send_from_directory, session
+from flask import Flask, Response, g, has_request_context, jsonify, request, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -32,6 +35,7 @@ CREATE TABLE IF NOT EXISTS users(
     farm_size TEXT DEFAULT '',
     region TEXT DEFAULT '',
     bio TEXT DEFAULT '',
+    language TEXT DEFAULT 'English',
     created TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS products(
@@ -65,6 +69,15 @@ CREATE TABLE IF NOT EXISTS posts(
     body TEXT NOT NULL,
     created TEXT DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS subscriptions(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    tx_ref TEXT UNIQUE NOT NULL,
+    plan TEXT NOT NULL DEFAULT 'premium-monthly',
+    amount REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created TEXT DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 LOCATIONS = {
@@ -74,6 +87,16 @@ LOCATIONS = {
     "Mekelle": {"lat": 13.50, "lon": 39.47},
     "Jimma": {"lat": 7.67, "lon": 36.83},
 }
+
+SUPPORTED_LANGUAGES = {
+    "English": "English",
+    "Amharic": "Amharic (አማርኛ)",
+    "Afaan Oromo": "Afaan Oromo",
+    "Tigrinya": "Tigrinya (ትግርኛ)",
+    "Somali": "Somali (Soomaali)",
+    "Arabic": "Arabic (العربية)",
+}
+PREMIUM_AMOUNT = 199
 
 
 def get_db():
@@ -94,6 +117,9 @@ def init_db():
     Path(app.config.get("DB_PATH", DB_PATH)).parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(app.config.get("DB_PATH", DB_PATH))
     connection.executescript(SCHEMA)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
+    if "language" not in columns:
+        connection.execute("ALTER TABLE users ADD COLUMN language TEXT DEFAULT 'English'")
     connection.commit()
     connection.close()
 
@@ -155,8 +181,33 @@ def public_user(user):
         "farm_size": user.get("farm_size", "") or "",
         "region": user.get("region", "") or "",
         "bio": user.get("bio", "") or "",
+        "language": user.get("language", "English") or "English",
         "created": user.get("created", ""),
     }
+
+
+def premium_status(user_id):
+    active = query(
+        "SELECT plan, amount, tx_ref, status, created FROM subscriptions "
+        "WHERE user_id=? AND status='active' ORDER BY id DESC LIMIT 1",
+        user_id,
+    )
+    latest = query(
+        "SELECT plan, amount, tx_ref, status, created FROM subscriptions "
+        "WHERE user_id=? ORDER BY id DESC LIMIT 1",
+        user_id,
+    )
+    return {
+        "active": bool(active),
+        "plan": active[0]["plan"] if active else "free",
+        "latest": latest[0] if latest else None,
+        "amount": PREMIUM_AMOUNT,
+        "currency": "ETB",
+    }
+
+
+def language_instruction(language):
+    return SUPPORTED_LANGUAGES.get(language, SUPPORTED_LANGUAGES["English"])
 
 
 def current_user():
@@ -442,7 +493,12 @@ def get_csrf():
 @app.get("/api/me")
 def me():
     user = current_user() if "uid" in session else None
-    return jsonify(user=public_user(user) if user else None, ai=ai_configuration(), payments=bool(os.getenv("CHAPA_SECRET_KEY")))
+    return jsonify(
+        user=public_user(user) if user else None,
+        ai=ai_configuration(),
+        payments=bool(os.getenv("CHAPA_SECRET_KEY")),
+        premium=premium_status(user["id"]) if user else None,
+    )
 
 
 @app.post("/api/<any(register,login):mode>")
@@ -455,11 +511,15 @@ def account(mode):
     if mode == "register":
         try:
             name = validate_text(data.get("name"), "Name", 80)
+            language = str(data.get("language", "English")).strip()
+            if language not in SUPPORTED_LANGUAGES:
+                language = "English"
             execute(
-                "INSERT INTO users(name, email, password) VALUES(?,?,?)",
+                "INSERT INTO users(name, email, password, language) VALUES(?,?,?,?)",
                 name,
                 email,
                 generate_password_hash(password),
+                language,
             )
         except ValueError as exc:
             return error(str(exc))
@@ -510,6 +570,17 @@ def profile():
     return jsonify(user=public_user(current_user()))
 
 
+@app.put("/api/preferences")
+@auth
+@csrf_protected
+def preferences():
+    language = str(json_body().get("language", "English")).strip()
+    if language not in SUPPORTED_LANGUAGES:
+        return error("Choose one of the supported languages.")
+    execute("UPDATE users SET language=? WHERE id=?", language, session["uid"])
+    return jsonify(user=public_user(current_user()))
+
+
 @app.post("/api/chat")
 @auth
 @csrf_protected
@@ -520,7 +591,10 @@ def chat():
         language = validate_text(data.get("lang", "English"), "Language", 40)
     except ValueError as exc:
         return error(str(exc))
-    return jsonify(answer=ask_ai(f"Answer in {language}: {question}"), source=ai_configuration()["provider"])
+    return jsonify(
+        answer=ask_ai(f"Answer in {language_instruction(language)}. Question: {question}"),
+        source=ai_configuration()["provider"],
+    )
 
 
 @app.post("/api/diagnose")
@@ -538,7 +612,7 @@ def diagnose():
         return error("Upload a JPG, PNG, or WEBP image up to 5 MB.")
     image_data = base64.b64encode(uploaded.read()).decode()
     prompt = (
-        f"In {request.form.get('lang', 'English')}, review this crop image. Describe visible symptoms, "
+        f"In {language_instruction(request.form.get('lang', 'English'))}, review this crop image. Describe visible symptoms, "
         "possible diseases or pests, visual evidence, uncertainty, and safe next steps. "
         "Do not claim a confirmed diagnosis."
     )
@@ -598,7 +672,7 @@ def data():
         """SELECT p.body, p.created, u.name FROM posts p
            JOIN users u ON u.id = p.user_id ORDER BY p.id DESC LIMIT 40"""
     )
-    diagnoses = query("SELECT result, created FROM diagnoses WHERE user_id=? ORDER BY id DESC LIMIT 20", session["uid"])
+    diagnoses = query("SELECT result, created FROM diagnoses WHERE user_id=? ORDER BY id DESC", session["uid"])
     orders = query(
         """SELECT o.tx_ref, o.amount, o.status, o.created, p.crop, p.location
            FROM orders o JOIN products p ON p.id=o.product_id
@@ -617,6 +691,7 @@ def data():
         price_comparison=comparison_rows(products),
         ai=ai_configuration(),
         payments=bool(os.getenv("CHAPA_SECRET_KEY")),
+        premium=premium_status(session["uid"]),
     )
 
 
@@ -702,6 +777,94 @@ def pay(product_id):
         "pending",
     )
     return jsonify(url=checkout["data"]["checkout_url"], reference=reference)
+
+
+@app.post("/api/premium/checkout")
+@auth
+@csrf_protected
+def premium_checkout():
+    status = premium_status(session["uid"])
+    if status["active"]:
+        return error("Premium is already active on this account.")
+    reference = "agripremium-" + secrets.token_hex(8)
+    return_url = os.getenv("BASE_URL", request.host_url.rstrip("/")) + "?premium_ref=" + quote(reference)
+    checkout = chapa(
+        "POST",
+        "initialize",
+        json={
+            "amount": str(PREMIUM_AMOUNT),
+            "currency": "ETB",
+            "tx_ref": reference,
+            "return_url": return_url,
+            "customization": {
+                "title": "AgriLink AI Premium",
+                "description": "One month of premium AgriLink history tools",
+            },
+        },
+    )
+    execute(
+        "INSERT INTO subscriptions(user_id,tx_ref,plan,amount,status) VALUES(?,?,?,?,?)",
+        session["uid"],
+        reference,
+        "premium-monthly",
+        PREMIUM_AMOUNT,
+        "pending",
+    )
+    return jsonify(url=checkout["data"]["checkout_url"], reference=reference, amount=PREMIUM_AMOUNT, currency="ETB")
+
+
+@app.post("/api/premium/verify/<reference>")
+@auth
+@csrf_protected
+def premium_verify(reference):
+    subscriptions = query(
+        "SELECT * FROM subscriptions WHERE tx_ref=? AND user_id=?",
+        reference,
+        session["uid"],
+    )
+    if not subscriptions:
+        return error("Premium payment not found for this account.", 404)
+    result = chapa("GET", "verify/" + quote(reference, safe="")).get("data", {})
+    if result.get("status") == "success" and float(result.get("amount", 0)) >= subscriptions[0]["amount"]:
+        execute("UPDATE subscriptions SET status='active' WHERE tx_ref=? AND user_id=?", reference, session["uid"])
+    return jsonify(ok=True, payment_status=result.get("status", "unknown"), premium=premium_status(session["uid"]))
+
+
+@app.get("/api/history/export")
+@auth
+def export_history():
+    if not premium_status(session["uid"])["active"]:
+        return error("History export is a Premium feature. Upgrade this account first.", 403)
+    diagnoses = query("SELECT created, result FROM diagnoses WHERE user_id=? ORDER BY id ASC", session["uid"])
+    orders = query(
+        """SELECT o.created, o.status, o.amount, o.tx_ref, p.crop, p.location
+           FROM orders o JOIN products p ON p.id=o.product_id
+           WHERE o.user_id=? ORDER BY o.id ASC""",
+        session["uid"],
+    )
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["type", "created", "status", "crop", "location", "amount_etb", "reference", "details"])
+    for item in diagnoses:
+        writer.writerow(["crop_diagnosis", item["created"], "saved", "", "", "", "", item["result"]])
+    for item in orders:
+        writer.writerow(
+            [
+                "marketplace_order",
+                item["created"],
+                item["status"],
+                item["crop"],
+                item["location"],
+                item["amount"],
+                item["tx_ref"],
+                "",
+            ]
+        )
+    return Response(
+        output.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=agrilink-history.csv"},
+    )
 
 
 @app.post("/api/verify/<reference>")
