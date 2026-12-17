@@ -17,7 +17,7 @@ Open `http://localhost:5000`. The frontend loads React and Babel from CDN, so lo
 
 `SECRET_KEY` must be a stable deployment secret for sessions to survive restarts. `PUBLIC_PREVIEW=1` is the default for HTTPS embedded Preview and sets `SameSite=None; Secure`; set `PUBLIC_PREVIEW=0` for plain HTTP localhost. `DB_PATH` must point to persistent storage in production; the default is `agrilink.db` beside `app.py` for local development.
 
-Managed Preview uses the project-provided Manus AI service (`MANUS_API_URL` and `MANUS_API_KEY`) for real server-side text and image analysis without exposing a provider key. In local environments, set `ANTHROPIC_API_KEY` to enable real Crop Doctor image analysis and AI Assistant responses through Anthropic. Alternatively, set `OPENAI_API_KEY` and optionally `OPENAI_API_BASE` plus `OPENAI_MODEL` to use a real OpenAI-compatible provider; the default model is `gpt-5-mini`. If no provider is configured, those endpoints return a clear configuration error and the UI does not show fake answers. Set `CHAPA_SECRET_KEY` to enable real Chapa checkout for marketplace purchases and the Premium plan; without it the UI clearly says that payment is unavailable and never creates demo orders or subscriptions. Set `BASE_URL` to the public return URL used by Chapa.
+Managed Preview uses the project-provided Manus AI service (`MANUS_API_URL` and `MANUS_API_KEY`) for real server-side text and image analysis without exposing a provider key. In local environments, set `ANTHROPIC_API_KEY` to enable real Crop Doctor image analysis and AI Assistant responses through Anthropic. Alternatively, set `OPENAI_API_KEY` and optionally `OPENAI_API_BASE` plus `OPENAI_MODEL` to use a real OpenAI-compatible provider; the default model is `gpt-5-mini`. If no provider is configured, those endpoints return a clear configuration error and the UI does not show fake answers. Set `CHAPA_SECRET_KEY` to enable real Chapa checkout for marketplace purchases and subscriptions; without it the UI clearly says that payment is unavailable and never creates demo orders or subscriptions. Set `CHAPA_WEBHOOK_SECRET` to the random secret configured for the Chapa webhook, set the webhook URL to `/api/chapa/webhook`, and set `BASE_URL` to the public return URL used by Chapa. `ADMIN_EMAILS` is a comma-separated allowlist for the revenue dashboard and plan controls. `MARKETPLACE_COMMISSION_RATE` defaults to `0.02` and `PROMOTED_LISTING_PRICE` defaults to `25` ETB.
 
 ## Accounts, history, and GitHub hosting
 
@@ -28,6 +28,10 @@ GitHub stores the source code but GitHub Pages cannot run this Flask API, create
 ## Languages and readability
 
 The interface offers English, Amharic, Afaan Oromo, Tigrinya, Somali, and Arabic. The selected language is stored per account and used in AI prompts. Crop Doctor and AI Assistant responses include Default, Readable, Serif, and Mono font choices; the selected response style is remembered locally for each feature.
+
+## Revenue and payments
+
+The revenue foundation provides configurable Free Farmer, Farmer Pro (99 ETB/month), and Business Pro (499 ETB/month) plans; a server-side payment ledger; exact amount/currency verification; idempotent Chapa webhook handling; subscription expiry fields; payment history; customer refund requests; promoted listing checkout; marketplace commission records; and administrator summary, payment, plan, and CSV report endpoints. Configure `ADMIN_EMAILS` before exposing admin surfaces. Chapa must be configured in test mode first and its webhook must be set to `https://your-domain.example/api/chapa/webhook` with the same `CHAPA_WEBHOOK_SECRET` value. The application never marks a subscription or order paid from a browser redirect alone.
 
 ## Premium
 

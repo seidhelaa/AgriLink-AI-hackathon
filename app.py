@@ -1,9 +1,13 @@
 import base64
 import csv
+import hashlib
+import hmac
 import io
+import json
 import os
 import secrets
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import wraps
 from urllib.parse import quote
@@ -78,6 +82,77 @@ CREATE TABLE IF NOT EXISTS subscriptions(
     status TEXT NOT NULL DEFAULT 'pending',
     created TEXT DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS plans(
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    price REAL NOT NULL CHECK(price >= 0),
+    currency TEXT NOT NULL DEFAULT 'ETB',
+    interval TEXT NOT NULL DEFAULT 'month',
+    features TEXT NOT NULL DEFAULT '[]',
+    active INTEGER NOT NULL DEFAULT 1,
+    created TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS payments(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    tx_ref TEXT UNIQUE NOT NULL,
+    kind TEXT NOT NULL,
+    plan_code TEXT,
+    order_id INTEGER,
+    amount REAL NOT NULL CHECK(amount >= 0),
+    currency TEXT NOT NULL DEFAULT 'ETB',
+    status TEXT NOT NULL DEFAULT 'pending',
+    chapa_reference TEXT,
+    payment_method TEXT,
+    raw_status TEXT,
+    created TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS commissions(
+    id INTEGER PRIMARY KEY,
+    order_id INTEGER UNIQUE NOT NULL REFERENCES orders(id),
+    gross_amount REAL NOT NULL,
+    commission_rate REAL NOT NULL,
+    commission_amount REAL NOT NULL,
+    seller_amount REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS advertisements(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    product_id INTEGER REFERENCES products(id),
+    title TEXT NOT NULL,
+    amount REAL NOT NULL CHECK(amount > 0),
+    status TEXT NOT NULL DEFAULT 'pending',
+    starts_at TEXT,
+    ends_at TEXT,
+    created TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS refunds(
+    id INTEGER PRIMARY KEY,
+    payment_id INTEGER NOT NULL REFERENCES payments(id),
+    amount REAL NOT NULL CHECK(amount > 0),
+    status TEXT NOT NULL DEFAULT 'requested',
+    reason TEXT DEFAULT '',
+    chapa_reference TEXT,
+    created TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS payment_events(
+    id INTEGER PRIMARY KEY,
+    event_key TEXT UNIQUE NOT NULL,
+    tx_ref TEXT,
+    event TEXT,
+    payload TEXT NOT NULL,
+    signature TEXT,
+    processed INTEGER NOT NULL DEFAULT 0,
+    created TEXT DEFAULT CURRENT_TIMESTAMP,
+    processed_at TEXT
+);
 """
 
 LOCATIONS = {
@@ -96,7 +171,8 @@ SUPPORTED_LANGUAGES = {
     "Somali": "Somali (Soomaali)",
     "Arabic": "Arabic (العربية)",
 }
-PREMIUM_AMOUNT = 199
+PREMIUM_AMOUNT = 99
+DEFAULT_COMMISSION_RATE = 0.02
 
 
 def get_db():
@@ -120,6 +196,33 @@ def init_db():
     columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
     if "language" not in columns:
         connection.execute("ALTER TABLE users ADD COLUMN language TEXT DEFAULT 'English'")
+    migrations = {
+        "orders": {
+            "seller_id": "INTEGER",
+            "currency": "TEXT DEFAULT 'ETB'",
+            "paid_at": "TEXT",
+            "refunded_amount": "REAL DEFAULT 0",
+        },
+        "subscriptions": {
+            "starts_at": "TEXT",
+            "expires_at": "TEXT",
+            "cancelled_at": "TEXT",
+            "renewal_status": "TEXT DEFAULT 'manual'",
+        },
+    }
+    for table, additions in migrations.items():
+        existing = {row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+        for column, definition in additions.items():
+            if column not in existing:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    connection.executemany(
+        "INSERT OR IGNORE INTO plans(code,name,price,features) VALUES(?,?,?,?)",
+        [
+            ("free", "Free Farmer", 0, '["Dashboard", "Community access"]'),
+            ("farmer-pro", "Farmer Pro", 99, '["AI tools", "History export", "Priority listings"]'),
+            ("business-pro", "Business Pro", 499, '["Business tools", "Promoted listings", "Revenue reports"]'),
+        ],
+    )
     connection.commit()
     connection.close()
 
@@ -183,6 +286,7 @@ def public_user(user):
         "bio": user.get("bio", "") or "",
         "language": user.get("language", "English") or "English",
         "created": user.get("created", ""),
+        "is_admin": admin_email_allowed(user),
     }
 
 
@@ -204,6 +308,45 @@ def premium_status(user_id):
         "amount": PREMIUM_AMOUNT,
         "currency": "ETB",
     }
+
+
+def configured_plans(include_inactive=False):
+    suffix = "" if include_inactive else " WHERE active=1"
+    plans = query("SELECT * FROM plans" + suffix + " ORDER BY price, id")
+    for plan in plans:
+        try:
+            plan["features"] = __import__("json").loads(plan.get("features") or "[]")
+        except Exception:
+            plan["features"] = []
+    return plans
+
+
+def admin_email_allowed(user):
+    allowed = {item.strip().lower() for item in os.getenv("ADMIN_EMAILS", "").split(",") if item.strip()}
+    return bool(user and user.get("email", "").lower() in allowed)
+
+
+def admin_required(function):
+    @wraps(function)
+    @auth
+    def wrapped(*args, **kwargs):
+        if not admin_email_allowed(current_user()):
+            return error("Administrator access is required.", 403)
+        return function(*args, **kwargs)
+
+    return wrapped
+
+
+def utc_now():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def payment_signature_valid(raw_body, supplied):
+    secret = os.getenv("CHAPA_WEBHOOK_SECRET") or os.getenv("CHAPA_SECRET_KEY")
+    if not secret or not supplied:
+        return False
+    expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, supplied)
 
 
 def language_instruction(language):
@@ -692,6 +835,9 @@ def data():
         ai=ai_configuration(),
         payments=bool(os.getenv("CHAPA_SECRET_KEY")),
         premium=premium_status(session["uid"]),
+        plans=configured_plans(),
+        billing_payments=query("SELECT tx_ref, kind, plan_code, amount, currency, status, payment_method, created FROM payments WHERE user_id=? ORDER BY id DESC LIMIT 50", session["uid"]),
+        is_admin=admin_email_allowed(user),
     )
 
 
@@ -749,6 +895,291 @@ def chapa(method, path, **kwargs):
     return response.json()
 
 
+def checkout_customer(user):
+    parts = (user.get("name") or "AgriLink Farmer").split(None, 1)
+    return {
+        "email": user["email"],
+        "first_name": parts[0][:60],
+        "last_name": (parts[1] if len(parts) > 1 else "Farmer")[:60],
+        **({"phone_number": user["phone"]} if user.get("phone") else {}),
+    }
+
+
+def exact_payment_match(result, payment):
+    return (
+        result.get("status") == "success"
+        and str(result.get("currency", "ETB")).upper() == str(payment["currency"]).upper()
+        and abs(float(result.get("amount", 0) or 0) - float(payment["amount"])) < 0.01
+        and str(result.get("tx_ref") or result.get("reference") or payment["tx_ref"]) == payment["tx_ref"]
+    )
+
+
+def apply_verified_payment(payment, result):
+    """Apply a verified payment exactly once; callers have already checked amount/currency."""
+    now = utc_now()
+    execute(
+        "UPDATE payments SET status='paid', chapa_reference=?, payment_method=?, raw_status=?, updated=? WHERE id=? AND status!='paid'",
+        result.get("reference") or result.get("ref_id"),
+        result.get("payment_method"),
+        result.get("status"),
+        now,
+        payment["id"],
+    )
+    if payment["kind"] == "subscription":
+        start = datetime.now(timezone.utc)
+        expires = start + timedelta(days=31)
+        execute(
+            "UPDATE subscriptions SET status='active', starts_at=?, expires_at=?, renewal_status='manual' WHERE tx_ref=?",
+            start.replace(microsecond=0).isoformat(),
+            expires.replace(microsecond=0).isoformat(),
+            payment["tx_ref"],
+        )
+    elif payment["kind"] == "order" and payment.get("order_id"):
+        order = query("SELECT * FROM orders WHERE id=?", payment["order_id"])
+        if order:
+            execute("UPDATE orders SET status='paid', paid_at=?, currency='ETB' WHERE id=?", now, payment["order_id"])
+            rate = float(os.getenv("MARKETPLACE_COMMISSION_RATE", DEFAULT_COMMISSION_RATE))
+            gross = float(order[0]["amount"])
+            commission = round(gross * rate, 2)
+            execute(
+                "INSERT OR IGNORE INTO commissions(order_id,gross_amount,commission_rate,commission_amount,seller_amount,status) VALUES(?,?,?,?,?,?)",
+                payment["order_id"],
+                gross,
+                rate,
+                commission,
+                round(gross - commission, 2),
+                "pending_settlement",
+            )
+    elif payment["kind"] == "advertisement" and payment.get("order_id"):
+        execute("UPDATE advertisements SET status='active' WHERE id=?", payment["order_id"])
+
+
+def verify_payment_record(tx_ref, expected_user_id=None):
+    payments = query("SELECT * FROM payments WHERE tx_ref=?", tx_ref)
+    if not payments:
+        return None, {"status": "not_found"}
+    payment = payments[0]
+    if expected_user_id is not None and payment["user_id"] != expected_user_id:
+        return None, {"status": "not_found"}
+    result = chapa("GET", "verify/" + quote(tx_ref, safe="")).get("data", {})
+    if exact_payment_match(result, payment):
+        apply_verified_payment(payment, result)
+        return payment, result
+    execute(
+        "UPDATE payments SET status=?, raw_status=?, updated=? WHERE id=? AND status='pending'",
+        result.get("status", "failed"),
+        result.get("status", "unknown"),
+        utc_now(),
+        payment["id"],
+    )
+    return payment, result
+
+
+@app.get("/api/plans")
+def plans():
+    return jsonify(plans=configured_plans())
+
+
+@app.get("/api/billing")
+@auth
+def billing():
+    subscriptions = query(
+        "SELECT s.*, p.name AS plan_name, p.currency FROM subscriptions s "
+        "LEFT JOIN plans p ON p.code=s.plan WHERE s.user_id=? ORDER BY s.id DESC",
+        session["uid"],
+    )
+    payments = query(
+        "SELECT tx_ref, kind, plan_code, order_id, amount, currency, status, payment_method, created, updated "
+        "FROM payments WHERE user_id=? ORDER BY id DESC LIMIT 100",
+        session["uid"],
+    )
+    return jsonify(plans=configured_plans(), subscriptions=subscriptions, payments=payments)
+
+
+@app.post("/api/billing/checkout")
+@auth
+@csrf_protected
+def billing_checkout():
+    data = json_body()
+    plan_code = str(data.get("plan_code", "")).strip().lower()
+    selected = query("SELECT * FROM plans WHERE code=? AND active=1", plan_code)
+    if not selected:
+        return error("That plan is not available.", 404)
+    plan = selected[0]
+    if float(plan["price"]) <= 0:
+        return error("The Free Farmer plan does not require checkout.")
+    user = current_user()
+    reference = "agri-plan-" + secrets.token_hex(10)
+    return_url = os.getenv("BASE_URL", request.host_url.rstrip("/")) + "?payment_ref=" + quote(reference)
+    checkout = chapa(
+        "POST",
+        "initialize",
+        json={
+            **checkout_customer(user),
+            "amount": str(plan["price"]),
+            "currency": plan["currency"],
+            "tx_ref": reference,
+            "callback_url": os.getenv("BASE_URL", request.host_url.rstrip("/")) + "/api/chapa/callback",
+            "return_url": return_url,
+            "customization": {"title": plan["name"], "description": "AgriLink AI subscription"},
+            "meta": {"user_id": session["uid"], "plan_code": plan_code},
+        },
+    )
+    execute(
+        "INSERT INTO payments(user_id,tx_ref,kind,plan_code,amount,currency,status) VALUES(?,?,?,?,?,?,?)",
+        session["uid"], reference, "subscription", plan_code, plan["price"], plan["currency"], "pending",
+    )
+    execute(
+        "INSERT INTO subscriptions(user_id,tx_ref,plan,amount,status) VALUES(?,?,?,?,?)",
+        session["uid"], reference, plan_code, plan["price"], "pending",
+    )
+    return jsonify(url=checkout["data"]["checkout_url"], reference=reference, plan=plan)
+
+
+@app.post("/api/billing/verify/<reference>")
+@auth
+@csrf_protected
+def billing_verify(reference):
+    payment, result = verify_payment_record(reference, session["uid"])
+    if not payment:
+        return error("Payment not found.", 404)
+    return jsonify(ok=True, payment_status=result.get("status", "unknown"), billing=billing().get_json())
+
+
+@app.get("/api/chapa/callback")
+def chapa_callback():
+    reference = request.args.get("trx_ref") or request.args.get("tx_ref")
+    if not reference:
+        return error("Missing transaction reference.", 400)
+    _payment, result = verify_payment_record(reference)
+    target = os.getenv("BASE_URL", request.host_url.rstrip("/"))
+    return jsonify(ok=bool(result.get("status") == "success"), reference=reference, status=result.get("status", "unknown"), return_url=target)
+
+
+@app.post("/api/chapa/webhook")
+def chapa_webhook():
+    raw = request.get_data()
+    signature = request.headers.get("x-chapa-signature") or request.headers.get("chapa-signature")
+    if not payment_signature_valid(raw, signature):
+        return error("Invalid webhook signature.", 401)
+    payload = request.get_json(silent=True) or {}
+    tx_ref = str(payload.get("tx_ref") or payload.get("reference") or "")
+    event_key = hashlib.sha256(raw).hexdigest()
+    try:
+        execute(
+            "INSERT INTO payment_events(event_key,tx_ref,event,payload,signature) VALUES(?,?,?,?,?)",
+            event_key, tx_ref, payload.get("event", ""), raw.decode("utf-8"), signature,
+        )
+    except sqlite3.IntegrityError:
+        return jsonify(ok=True, duplicate=True)
+    if tx_ref:
+        payment = query("SELECT * FROM payments WHERE tx_ref=?", tx_ref)
+        if payment:
+            _record, verified = verify_payment_record(tx_ref)
+            execute("UPDATE payment_events SET processed=1, processed_at=? WHERE event_key=?", utc_now(), event_key)
+            return jsonify(ok=True, status=verified.get("status", "unknown"))
+    execute("UPDATE payment_events SET processed=1, processed_at=? WHERE event_key=?", utc_now(), event_key)
+    return jsonify(ok=True, ignored=True)
+
+
+@app.get("/api/billing/transactions")
+@auth
+def billing_transactions():
+    return jsonify(payments=query("SELECT * FROM payments WHERE user_id=? ORDER BY id DESC", session["uid"]))
+
+
+@app.post("/api/billing/refunds/<int:payment_id>")
+@auth
+@csrf_protected
+def request_refund(payment_id):
+    payment = query("SELECT * FROM payments WHERE id=? AND user_id=? AND status='paid'", payment_id, session["uid"])
+    if not payment:
+        return error("Paid payment not found.", 404)
+    data = json_body()
+    reason = validate_text(data.get("reason", "Customer requested refund"), "Reason", 300, required=False)
+    refund_id = execute("INSERT INTO refunds(payment_id,amount,reason) VALUES(?,?,?)", payment_id, payment[0]["amount"], reason)
+    return jsonify(ok=True, refund_id=refund_id, status="requested")
+
+
+@app.post("/api/products/<int:product_id>/promote")
+@auth
+@csrf_protected
+def promote_product(product_id):
+    product = query("SELECT * FROM products WHERE id=? AND user_id=?", product_id, session["uid"])
+    if not product:
+        return error("Listing not found.", 404)
+    amount = float(json_body().get("amount") or os.getenv("PROMOTED_LISTING_PRICE", "25"))
+    if amount <= 0:
+        return error("Promoted listing amount must be positive.")
+    reference = "agri-ad-" + secrets.token_hex(10)
+    return_url = os.getenv("BASE_URL", request.host_url.rstrip("/")) + "?payment_ref=" + quote(reference)
+    checkout = chapa(
+        "POST", "initialize",
+        json={**checkout_customer(current_user()), "amount": str(amount), "currency": "ETB", "tx_ref": reference,
+              "callback_url": os.getenv("BASE_URL", request.host_url.rstrip("/")) + "/api/chapa/callback", "return_url": return_url,
+              "customization": {"title": "Promoted AgriLink listing", "description": product[0]["crop"]}},
+    )
+    ad_id = execute("INSERT INTO advertisements(user_id,product_id,title,amount) VALUES(?,?,?,?)", session["uid"], product_id, product[0]["crop"], amount)
+    execute("INSERT INTO payments(user_id,tx_ref,kind,order_id,amount,currency,status) VALUES(?,?,?,?,?,?,?)", session["uid"], reference, "advertisement", ad_id, amount, "ETB", "pending")
+    return jsonify(url=checkout["data"]["checkout_url"], reference=reference, advertisement_id=ad_id)
+
+
+@app.get("/api/admin/summary")
+@admin_required
+def admin_summary():
+    totals = query("SELECT COALESCE(SUM(CASE WHEN status='paid' THEN amount ELSE 0 END),0) AS gross, COUNT(*) AS payments, SUM(status='paid') AS successful, SUM(status IN ('failed','cancelled')) AS failed FROM payments")[0]
+    by_kind = query("SELECT kind, COALESCE(SUM(CASE WHEN status='paid' THEN amount ELSE 0 END),0) AS amount, COUNT(*) AS count FROM payments GROUP BY kind ORDER BY amount DESC")
+    commissions = query("SELECT COALESCE(SUM(commission_amount),0) AS amount FROM commissions WHERE status!='refunded'")[0]["amount"]
+    active = query("SELECT COUNT(*) AS count FROM subscriptions WHERE status='active' AND (expires_at IS NULL OR expires_at>?)", utc_now())[0]["count"]
+    refunds = query("SELECT COALESCE(SUM(amount),0) AS amount, COUNT(*) AS count FROM refunds WHERE status IN ('requested','approved','paid')")[0]
+    return jsonify(gross_revenue=totals["gross"], net_revenue=round(float(totals["gross"])-float(refunds["amount"]),2), marketplace_commissions=commissions, active_subscriptions=active, refunds=refunds, payment_counts=totals, by_kind=by_kind)
+
+
+@app.get("/api/admin/payments")
+@admin_required
+def admin_payments():
+    return jsonify(payments=query("SELECT p.*, u.email FROM payments p JOIN users u ON u.id=p.user_id ORDER BY p.id DESC LIMIT 500"))
+
+
+@app.get("/api/admin/plans")
+@admin_required
+def admin_plans():
+    return jsonify(plans=configured_plans(True))
+
+
+@app.put("/api/admin/plans/<code>")
+@admin_required
+@csrf_protected
+def admin_update_plan(code):
+    data = json_body()
+    plan = query("SELECT * FROM plans WHERE code=?", code)
+    if not plan:
+        return error("Plan not found.", 404)
+    try:
+        price = float(data.get("price", plan[0]["price"]))
+        if price < 0:
+            raise ValueError
+        name = validate_text(data.get("name", plan[0]["name"]), "Plan name", 100)
+        features = data.get("features", json.loads(plan[0]["features"] or "[]"))
+        if not isinstance(features, list):
+            raise ValueError
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return error("Enter a valid plan name, non-negative price, and feature list.")
+    execute("UPDATE plans SET name=?, price=?, features=?, active=?, updated=? WHERE code=?", name, price, json.dumps(features), int(bool(data.get("active", plan[0]["active"]))), utc_now(), code)
+    return jsonify(plan=configured_plans(True))
+
+
+@app.get("/api/admin/reports/revenue.csv")
+@admin_required
+def admin_revenue_csv():
+    rows = query("SELECT created, kind, tx_ref, amount, currency, status, plan_code, order_id FROM payments ORDER BY id ASC")
+    output = io.StringIO(); writer = csv.writer(output)
+    writer.writerow(["created", "kind", "reference", "amount", "currency", "status", "plan", "order_id"])
+    for row in rows:
+        writer.writerow([row[key] for key in ("created", "kind", "tx_ref", "amount", "currency", "status", "plan_code", "order_id")])
+    return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=agrilink-revenue.csv"})
+
+
 @app.post("/api/pay/<int:product_id>")
 @auth
 @csrf_protected
@@ -762,19 +1193,27 @@ def pay(product_id):
         "POST",
         "initialize",
         json={
+            **checkout_customer(current_user()),
             "amount": str(product["price"]),
             "currency": "ETB",
             "tx_ref": reference,
+            "callback_url": os.getenv("BASE_URL", request.host_url.rstrip("/")) + "/api/chapa/callback",
             "return_url": os.getenv("BASE_URL", "http://localhost:5000"),
         },
     )
-    execute(
-        "INSERT INTO orders(user_id,product_id,tx_ref,amount,status) VALUES(?,?,?,?,?)",
+    order_id = execute(
+        "INSERT INTO orders(user_id,product_id,seller_id,tx_ref,amount,currency,status) VALUES(?,?,?,?,?,?,?)",
         session["uid"],
         product_id,
+        product["user_id"],
         reference,
         product["price"],
+        "ETB",
         "pending",
+    )
+    execute(
+        "INSERT INTO payments(user_id,tx_ref,kind,order_id,amount,currency,status) VALUES(?,?,?,?,?,?,?)",
+        session["uid"], reference, "order", order_id, product["price"], "ETB", "pending",
     )
     return jsonify(url=checkout["data"]["checkout_url"], reference=reference)
 
@@ -795,6 +1234,8 @@ def premium_checkout():
             "amount": str(PREMIUM_AMOUNT),
             "currency": "ETB",
             "tx_ref": reference,
+            **checkout_customer(current_user()),
+            "callback_url": os.getenv("BASE_URL", request.host_url.rstrip("/")) + "/api/chapa/callback",
             "return_url": return_url,
             "customization": {
                 "title": "AgriLink AI Premium",
@@ -806,9 +1247,13 @@ def premium_checkout():
         "INSERT INTO subscriptions(user_id,tx_ref,plan,amount,status) VALUES(?,?,?,?,?)",
         session["uid"],
         reference,
-        "premium-monthly",
+        "farmer-pro",
         PREMIUM_AMOUNT,
         "pending",
+    )
+    execute(
+        "INSERT INTO payments(user_id,tx_ref,kind,plan_code,amount,currency,status) VALUES(?,?,?,?,?,?,?)",
+        session["uid"], reference, "subscription", "farmer-pro", PREMIUM_AMOUNT, "ETB", "pending",
     )
     return jsonify(url=checkout["data"]["checkout_url"], reference=reference, amount=PREMIUM_AMOUNT, currency="ETB")
 
@@ -824,9 +1269,9 @@ def premium_verify(reference):
     )
     if not subscriptions:
         return error("Premium payment not found for this account.", 404)
-    result = chapa("GET", "verify/" + quote(reference, safe="")).get("data", {})
-    if result.get("status") == "success" and float(result.get("amount", 0)) >= subscriptions[0]["amount"]:
-        execute("UPDATE subscriptions SET status='active' WHERE tx_ref=? AND user_id=?", reference, session["uid"])
+    payment, result = verify_payment_record(reference, session["uid"])
+    if not payment and result.get("status") == "not_found":
+        result = chapa("GET", "verify/" + quote(reference, safe="")).get("data", {})
     return jsonify(ok=True, payment_status=result.get("status", "unknown"), premium=premium_status(session["uid"]))
 
 
@@ -874,9 +1319,9 @@ def verify(reference):
     orders = query("SELECT * FROM orders WHERE tx_ref=? AND user_id=?", reference, session["uid"])
     if not orders:
         return error("Order not found.", 404)
-    result = chapa("GET", "verify/" + reference).get("data", {})
-    if result.get("status") == "success" and float(result.get("amount", 0)) >= orders[0]["amount"]:
-        execute("UPDATE orders SET status='paid' WHERE tx_ref=?", reference)
+    payment, result = verify_payment_record(reference, session["uid"])
+    if not payment:
+        result = chapa("GET", "verify/" + quote(reference, safe="")).get("data", {})
     return jsonify(ok=True, status=result.get("status", "unknown"))
 
 

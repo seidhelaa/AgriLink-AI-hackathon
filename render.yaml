@@ -18,6 +18,22 @@ services:
         sync: false
       - key: CHAPA_SECRET_KEY
         sync: false
+      - key: CHAPA_WEBHOOK_SECRET
+        sync: false
+      - key: ADMIN_EMAILS
+        sync: false
+      - key: MARKETPLACE_COMMISSION_RATE
+        value: "0.02"
+      - key: PROMOTED_LISTING_PRICE
+        value: "25"
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_API_BASE
+        sync: false
+      - key: OPENAI_MODEL
+        sync: false
       - key: BASE_URL
         sync: false
     disk:

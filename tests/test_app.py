@@ -122,7 +122,7 @@ class AgriLinkApiTests(unittest.TestCase):
             checkout = self.client.post("/api/premium/checkout", json={}, headers=self.headers())
             self.assertEqual(checkout.status_code, 200)
             reference = checkout.get_json()["reference"]
-            self.assertEqual(checkout.get_json()["amount"], 199)
+            self.assertEqual(checkout.get_json()["amount"], 99)
             self.assertEqual(self.client.get("/api/data").get_json()["premium"]["active"], False)
 
             from app import execute
